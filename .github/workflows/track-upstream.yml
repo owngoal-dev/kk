@@ -1,8 +1,13 @@
 # Follow EYHN/kwwk's releases. Once a day, compare upstream's latest release
-# with Configuration/version.txt; when upstream is ahead, repin KWWK_REF to the
-# commit that release tagged, set the same X.Y.Z, prove the patch set still
-# applies and the iOS build passes, then push the commit and the vX.Y.Z tag and
-# dispatch release.yml for it.
+# with Configuration/version.txt on ubuntu-latest; only when upstream is ahead,
+# spin up a macOS runner, repin KWWK_REF to the commit that release tagged, set
+# the same X.Y.Z, prove the patch set still applies and the iOS build passes
+# (caching the SwiftPM scratch directory so release.yml reuses compiled deps),
+# then push the commit and the vX.Y.Z tag and dispatch release.yml for it.
+#
+# If the current version's tag already exists without a GitHub Release (for
+# example after a transient release failure), the check job re-dispatches
+# release.yml for that tag directly without allocating a macOS runner here.
 #
 # The release is dispatched rather than left to the tag push: a tag pushed with
 # GITHUB_TOKEN does not trigger other workflows. A repin that fails opens (or
@@ -15,6 +20,12 @@ on:
   schedule:
     - cron: "23 2 * * *"
   workflow_dispatch:
+    inputs:
+      runner:
+        description: "macOS runner label for the build job"
+        required: false
+        default: "macos-15"
+        type: string
 
 permissions:
   contents: write
@@ -26,13 +37,18 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  track:
-    runs-on: macos-26
-    timeout-minutes: 90
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      behind: ${{ steps.upstream.outputs.behind }}
+      tag: ${{ steps.upstream.outputs.tag }}
+      version: ${{ steps.upstream.outputs.version }}
+      sha: ${{ steps.upstream.outputs.sha }}
 
     steps:
       - name: Check out kk
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Compare with upstream's latest release
         id: upstream
@@ -42,17 +58,23 @@ jobs:
           tag="$(gh api repos/EYHN/kwwk/releases/latest --jq .tag_name)"
           [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "error: unexpected upstream tag '$tag'" >&2; exit 65; }
           upstream="${tag#v}"
-          current="$(tr -d '[:space:]' <Configuration/version.txt)"
-          current="${current%%-*}"
+          current_full="$(tr -d '[:space:]' <Configuration/version.txt)"
+          current="${current_full%%-*}"
           newest="$(printf '%s\n%s\n' "$upstream" "$current" | sort -V | tail -n1)"
           if [[ "$upstream" == "$current" || "$newest" != "$upstream" ]] || git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
-            echo "kk $current is current with upstream $upstream"
+            echo "kk $current_full is current with upstream $upstream"
+            current_tag="v${current_full}"
+            if git ls-remote --exit-code --tags origin "refs/tags/$current_tag" >/dev/null &&
+               ! gh release view "$current_tag" >/dev/null 2>&1; then
+              echo "release $current_tag is missing; re-dispatching release.yml"
+              gh workflow run release.yml --ref "$current_tag"
+            fi
             echo "behind=false" >>"$GITHUB_OUTPUT"
             exit 0
           fi
           # The commits endpoint peels lightweight and annotated tags alike.
           sha="$(gh api "repos/EYHN/kwwk/commits/$tag" --jq .sha)"
-          echo "upstream $tag ($sha) is ahead of kk $current"
+          echo "upstream $tag ($sha) is ahead of kk $current_full"
           {
             echo "behind=true"
             echo "tag=$tag"
@@ -60,43 +82,91 @@ jobs:
             echo "sha=$sha"
           } >>"$GITHUB_OUTPUT"
 
+  track:
+    needs: check
+    if: needs.check.outputs.behind == 'true'
+    runs-on: ${{ inputs.runner || 'macos-15' }}
+    timeout-minutes: 90
+
+    steps:
+      - name: Check out kk
+        uses: actions/checkout@v7
+
       - name: Select newest Xcode
-        if: steps.upstream.outputs.behind == 'true'
+        id: xcode
         run: |
           latest="$(ls -d /Applications/Xcode*.app | sort -V | tail -n1)"
           sudo xcode-select -s "$latest/Contents/Developer"
           xcodebuild -version
+          swift --version
+          xcode_build="$(xcodebuild -version | awk '/^Build version/{print $3}')"
+          [[ -n "$xcode_build" ]] || { echo "error: could not read Xcode build version" >&2; exit 65; }
+          echo "build=$xcode_build" >>"$GITHUB_OUTPUT"
 
-      - name: Repin and build
-        if: steps.upstream.outputs.behind == 'true'
+      - name: Repin and prepare patched source
+        id: source
         run: |
-          make set-version VERSION="${{ steps.upstream.outputs.version }}"
+          make set-version VERSION="${{ needs.check.outputs.version }}"
+          sed -i '' -e "s|^KWWK_REF=.*|KWWK_REF=${{ needs.check.outputs.sha }}|" Configuration/upstream.env
           make check
-          make bump-upstream REF="${{ steps.upstream.outputs.sha }}"
+          make source
+          if [[ -f build/src/Package.resolved ]]; then
+            deps_hash="$(shasum -a 256 build/src/Package.resolved | awk '{print $1}')"
+          else
+            deps_hash="$(shasum -a 256 build/src/Package.swift | awk '{print $1}')"
+          fi
+          echo "deps_hash=$deps_hash" >>"$GITHUB_OUTPUT"
+
+      - name: Restore SwiftPM build cache
+        id: spm-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: build/ios-arm64
+          key: swiftpm-ios-${{ runner.os }}-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ steps.source.outputs.deps_hash }}
+          restore-keys: |
+            swiftpm-ios-${{ runner.os }}-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-
+
+      - name: Build for iOS
+        run: |
+          make build
+          rm -rf build/ios-arm64/payload
+
+      # Save before dispatching release.yml so the release run immediately
+      # restores the compiled dependency cache instead of cold-building.
+      - name: Save SwiftPM build cache
+        if: steps.spm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: build/ios-arm64
+          key: swiftpm-ios-${{ runner.os }}-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ steps.source.outputs.deps_hash }}
 
       - name: Push the repin and its tag
-        if: steps.upstream.outputs.behind == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.upstream.outputs.tag }}
+          TAG: ${{ needs.check.outputs.tag }}
+          RUNNER: ${{ inputs.runner }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add Configuration/upstream.env Configuration/version.txt
           git commit -m "Track kwwk $TAG"
           git tag "$TAG"
-          git push origin HEAD:main "refs/tags/$TAG"
-          gh workflow run release.yml --ref "$TAG"
+          git push --atomic origin HEAD:main "refs/tags/$TAG"
+          if [[ -n "$RUNNER" && "$RUNNER" != "macos-15" ]]; then
+            gh workflow run release.yml --ref "$TAG" -f "runner=$RUNNER"
+          else
+            gh workflow run release.yml --ref "$TAG"
+          fi
 
       - name: Report a failed repin
-        if: failure() && steps.upstream.outputs.behind == 'true'
+        if: failure()
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.upstream.outputs.tag }}
+          TAG: ${{ needs.check.outputs.tag }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           title="Tracking kwwk $TAG failed"
-          body="Repinning to EYHN/kwwk $TAG (${{ steps.upstream.outputs.sha }}) failed: $RUN_URL"
+          body="Repinning to EYHN/kwwk $TAG (${{ needs.check.outputs.sha }}) failed: $RUN_URL"
           existing="$(gh issue list --state open --search "in:title \"$title\"" --json number --jq '.[0].number')"
           if [[ -n "$existing" ]]; then
             gh issue comment "$existing" --body "$body"
