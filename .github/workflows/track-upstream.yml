@@ -24,7 +24,7 @@ on:
       runner:
         description: "macOS runner label for the build job"
         required: false
-        default: "macos-15"
+        default: "xcode-27"
         type: string
 
 permissions:
@@ -85,7 +85,7 @@ jobs:
   track:
     needs: check
     if: needs.check.outputs.behind == 'true'
-    runs-on: ${{ inputs.runner || 'macos-15' }}
+    runs-on: ${{ inputs.runner || 'xcode-27' }}
     timeout-minutes: 90
 
     steps:
@@ -152,7 +152,7 @@ jobs:
           git commit -m "Track kwwk $TAG"
           git tag "$TAG"
           git push --atomic origin HEAD:main "refs/tags/$TAG"
-          if [[ -n "$RUNNER" && "$RUNNER" != "macos-15" ]]; then
+          if [[ -n "$RUNNER" && "$RUNNER" != "xcode-27" ]]; then
             gh workflow run release.yml --ref "$TAG" -f "runner=$RUNNER"
           else
             gh workflow run release.yml --ref "$TAG"

@@ -20,7 +20,7 @@ on:
       runner:
         description: "macOS runner label"
         required: false
-        default: "macos-15"
+        default: "xcode-27"
         type: string
 
 permissions:
@@ -32,7 +32,7 @@ concurrency:
 
 jobs:
   deb:
-    runs-on: ${{ inputs.runner || 'macos-15' }}
+    runs-on: ${{ inputs.runner || 'xcode-27' }}
     timeout-minutes: 90
 
     steps:
